@@ -1,0 +1,40 @@
+#!/bin/bash
+# sudo u5303a-setup            after each power-on: load the module and apply the live bridge fixes
+# sudo u5303a-setup --unload   unload the module, for example before giving the card to a VM
+# It does not open the card, start DMA or touch firmware.
+set -eu
+stop() { echo "STOP: $*" >&2; exit 1; }
+[ "$(id -u)" = 0 ] || stop "run it with sudo"
+case "${1:-}" in
+  "") ;;
+  --unload) modprobe -r agmodinst; rm -f /dev/agmodinst /dev/agmod0; echo "unloaded"; exit 0 ;;
+  *) stop "unknown option $1" ;;
+esac
+
+cards=()
+for d in /sys/bus/pci/devices/*; do
+  [ "$(cat "$d/vendor" "$d/device" | tr '\n' ' ')" = "0x15bc 0x1296 " ] && cards+=("$d")
+done
+[ ${#cards[@]} = 1 ] || stop "expected one U5303A, found ${#cards[@]}"
+D=${cards[0]}
+[ ! -e "$D/driver" ] || stop "the card already has a driver: $(basename "$(readlink "$D/driver")")"
+[ ! -e /sys/module/agmodinst ] || stop "agmodinst is already loaded"
+# The IOMMU in strict mode keeps the card out of memory it was not given.
+[ -e "$D/iommu_group/type" ] || stop "no IOMMU for the card: turn it on in the BIOS"
+[ "$(cat "$D/iommu_group/type")" = DMA ] || echo DMA > "$D/iommu_group/type"
+[ "$(cat "$D/iommu_group/type")" = DMA ] || stop "the IOMMU is not in strict mode"
+
+# The host's requests carry the bus number of the slot's root port, device 0.
+port=$(basename "$(dirname "$(readlink -f "$D")")")
+bus=$(echo "$port" | cut -d: -f2)
+[[ $bus =~ ^[0-9a-f]{2}$ ]] || stop "cannot tell the bus of the card's slot from '$port'"
+
+trap 'echo "Setup is NOT complete. Do not use the card; sudo u5303a-setup --unload undoes the loading." >&2' ERR
+modprobe agmodinst dbgl=0x12 autostart=0 nodma=0
+major=$(awk '$2=="agmodinst"{print $1}' /proc/devices)
+rm -f /dev/agmodinst /dev/agmod0
+mknod -m 660 /dev/agmodinst c "$major" 0
+mknod -m 660 /dev/agmod0 c "$major" 1
+chgrp "${SUDO_GID:-0}" /dev/agmodinst /dev/agmod0
+python3 -I -B /usr/lib/python3/dist-packages/u5303a/bridge.py apply --host-bus "$bus"
+echo "READY"

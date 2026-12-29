@@ -1,0 +1,401 @@
+a24 2
+#include <linux/slab.h>
+#include <linux/dma-mapping.h>
+d59 2
+a60 2
+int autostart = 0; // 1 queues two DMA blocks, whose completions share one status bit
+int mmap = 0; // broken since 3.5.5, and the user library falls back to ioctls when it is refused
+a63 1
+int dma_timeout_ms = 1000;
+a76 4
+module_param(dma_timeout_ms, int, 0644);
+
+// Protects aq_drv.devices[] against concurrent open and remove.
+static DEFINE_MUTEX(aq_devices_lock);
+d84 5
+d97 7
+a103 2
+    // The legacy PLX9054/9080 style devices are left out: their DMA code was not reviewed or
+    // fixed, and the generic PLX and ADLINK IDs would claim unrelated cards.
+a146 3
+    if (maxdev < 1)
+        maxdev = 1;
+
+d151 1
+a151 1
+    aq_drv->devices = kcalloc(maxdev, sizeof(struct agmodinst_device *), GFP_KERNEL);
+d155 2
+d178 1
+a178 1
+    printk(ACQRS_INFO "Initializing module " MOD_NAME " (Agilent Modular Instruments Driver) version " MOD_VERSION " (6.12 port, fixed)\n");
+a398 2
+    mutex_lock(&aq_devices_lock);
+
+a401 2
+    {
+        mutex_unlock(&aq_devices_lock);
+a402 1
+    }
+a405 2
+    {
+        mutex_unlock(&aq_devices_lock);
+a406 1
+    }
+a408 1
+    aq_dev->touched = 1;
+a410 2
+    mutex_unlock(&aq_devices_lock);
+
+d431 1
+a432 1
+    mutex_lock(&aq_dev->dma_lock);
+a434 5
+    mutex_unlock(&aq_dev->dma_lock);
+
+    mutex_lock(&aq_devices_lock);
+    aq_dev->dev = 0;
+    mutex_unlock(&aq_devices_lock);
+a452 1
+    {
+a453 2
+        return retcode;
+    }
+a478 28
+static void agmodinst_free_dma(struct agmodinst_dma *dma)
+{
+    kfree(dma->desc);
+    kfree(dma->pages);
+    kfree(dma->page_addr);
+    kfree(dma->page_len);
+    dma->desc = NULL;
+    dma->pages = NULL;
+    dma->page_addr = NULL;
+    dma->page_len = NULL;
+}
+
+
+//////////////////////////////////////////////////////////////////////////////////////////
+static int agmodinst_alloc_dma(struct agmodinst_dma *dma)
+{
+    // kmalloc aligns power of two sizes naturally: the descriptor block does not cross a page.
+    dma->desc      = kzalloc(DMA_DESC_SIZE, GFP_KERNEL);
+    dma->pages     = kcalloc(AGMODINST_MAX_PAGES, sizeof(struct page *), GFP_KERNEL);
+    dma->page_addr = kcalloc(AGMODINST_MAX_PAGES, sizeof(dma_addr_t), GFP_KERNEL);
+    dma->page_len  = kcalloc(AGMODINST_MAX_PAGES, sizeof(u32), GFP_KERNEL);
+
+    // The caller frees everything on failure.
+    return dma->desc && dma->pages && dma->page_addr && dma->page_len ? 0 : -ENOMEM;
+}
+
+
+//////////////////////////////////////////////////////////////////////////////////////////
+a483 2
+    int dev_num;
+    int retval;
+d491 3
+d495 4
+a498 1
+    aq_dev = kzalloc(sizeof(struct agmodinst_device), GFP_KERNEL);
+d502 9
+d515 4
+a518 1
+    aq_dev->has_dma_autostart = 0xff;
+d520 2
+a521 5
+    mutex_init(&aq_dev->dma_lock);
+    spin_lock_init(&aq_dev->irq_lock);
+    init_waitqueue_head(&aq_dev->wait_acq);
+    init_waitqueue_head(&aq_dev->wait_proc);
+    init_waitqueue_head(&aq_dev->wait_dma);
+d523 4
+a526 15
+    // Legacy devices can still be forced here through sysfs new_id.
+    if (!agmodinst_is_dev_iolibs(aq_dev))
+    {
+        printk(ACQRS_ERR "Device %s is not supported by this build.\n", name_device);
+        retval = -ENODEV;
+        goto fail_free;
+    }
+
+    // Enable the device. Bus mastering stays off until the first DMA transfer.
+    retval = pci_enable_device(pci_dev);
+    if (retval)
+    {
+        printk(ACQRS_ERR "Cannot enable device %s.\n", name_device);
+        goto fail_free;
+    }
+d528 1
+a528 4
+    // Descriptors have 64 bit addresses, but nothing documents what the card really drives:
+    // keep the 32 bit default, explicitly. The IOMMU provides addresses below 4 GB.
+    retval = dma_set_mask_and_coherent(&pci_dev->dev, DMA_BIT_MASK(32));
+    if (retval)
+d530 2
+a531 2
+        printk(ACQRS_ERR "Cannot set DMA mask for device %s.\n", name_device);
+        goto fail_disable;
+d534 2
+a535 5
+    // Device info
+    aq_dev->res.busNumber = (long)pci_dev->bus->number;
+    aq_dev->res.devNumber = (long)PCI_SLOT(pci_dev->devfn);
+    aq_dev->res.slotNumber = (long)-1;
+    aq_dev->res.chassis = (long)-1;
+d544 2
+d547 1
+a547 1
+    if (index_to_direct == 0 || !(pci_resource_flags(pci_dev, 0) & IORESOURCE_MEM))
+d549 13
+a561 3
+        printk(ACQRS_ERR "Invalid IO Resources.\n" );
+        retval = -ENODEV;
+        goto fail_disable;
+d564 11
+a574 5
+    aq_dev->index_to_direct = index_to_direct;
+    aq_dev->res.controlPhys = pci_resource_start(pci_dev, 0);
+    aq_dev->res.controlSize = pci_resource_len(pci_dev, 0);
+    aq_dev->res.directPhys  = pci_resource_start(pci_dev, index_to_direct);
+    aq_dev->res.directSize  = pci_resource_len(pci_dev, index_to_direct);
+d576 4
+a579 9
+    // All register offsets used by the driver itself are below these sizes. A PCI rescan or a
+    // failed reset can leave the card with BARs that are smaller, or not assigned at all.
+    if (aq_dev->res.controlPhys == 0 || aq_dev->res.controlSize < 0x1000 ||
+        aq_dev->res.directPhys == 0  || aq_dev->res.directSize < 0x281000)
+    {
+        printk(ACQRS_ERR "Unexpected BAR sizes %#llx %#llx.\n", aq_dev->res.controlSize, aq_dev->res.directSize);
+        retval = -ENODEV;
+        goto fail_disable;
+    }
+d581 2
+a582 3
+    retval = pci_request_region(pci_dev, 0, MOD_NAME);
+    if (retval)
+        goto fail_disable;
+d584 1
+a584 3
+    retval = pci_request_region(pci_dev, index_to_direct, MOD_NAME);
+    if (retval)
+        goto fail_region0;
+d586 4
+a589 1
+    retval = -ENOMEM;
+d591 7
+a597 3
+    aq_dev->res.controlVirt = (unsigned long)ioremap_nocache(aq_dev->res.controlPhys, aq_dev->res.controlSize);
+    if (aq_dev->res.controlVirt == 0)
+        goto fail_region1;
+d599 1
+a599 3
+    aq_dev->res.directVirt = (unsigned long)ioremap_nocache(aq_dev->res.directPhys, aq_dev->res.directSize);
+    if (aq_dev->res.directVirt == 0)
+        goto fail_unmap0;
+d601 2
+a602 4
+    if (dbgl&DINIT) printk(ACQRS_INFO "  Control addresses (BAR0) %#llx %#llx.\n",
+            aq_dev->res.controlPhys, aq_dev->res.controlSize);
+    if (dbgl&DINIT) printk(ACQRS_INFO "  Direct addresses (BAR%d) %#llx %#llx.\n", index_to_direct,
+            aq_dev->res.directPhys, aq_dev->res.directSize);
+d604 4
+a607 3
+    // Allocate descriptor space. Kernel memory is never swapped out.
+    aq_dev->dma_desc_size = DMA_DESC_SIZE;
+    if (agmodinst_alloc_dma(&aq_dev->dma_0) || agmodinst_alloc_dma(&aq_dev->dma_1))
+d609 13
+a621 3
+        printk(ACQRS_ERR "Cannot allocate DMA descriptor memory.\n");
+        goto fail_dma;
+    }
+d623 2
+a624 2
+    // Register blocks. They have to be known before the interrupt handler is installed.
+    aq_dev->res.interrupt = pci_dev->irq;
+d626 2
+a627 6
+    if(    aq_dev->device_id==PCI_DEVICE_ID_M9703A
+        || aq_dev->device_id==PCI_DEVICE_ID_M9709A
+        || aq_dev->device_id==PCI_DEVICE_ID_M9703B
+        || aq_dev->device_id==PCI_DEVICE_ID_M9710A )
+    {
+        if (aq_dev->res.directSize < 0x800000)
+d629 6
+a634 3
+            printk(ACQRS_ERR "Unexpected BAR size %#llx.\n", aq_dev->res.directSize);
+            retval = -ENODEV;
+            goto fail_dma;
+d636 9
+d646 1
+a646 22
+        aq_dev->ctrl_int_addr    = aq_dev->res.directVirt +  0x80000;
+        aq_dev->dma_chan_addr[0] = aq_dev->res.directVirt + 0x480000;
+        aq_dev->dma_chan_addr[1] = aq_dev->res.directVirt + 0x580000;
+        aq_dev->dma_chan_addr[2] = aq_dev->res.directVirt + 0x680000;
+        aq_dev->dma_chan_addr[3] = aq_dev->res.directVirt + 0x780000;
+
+        if( aq_dev->device_id!=PCI_DEVICE_ID_M9703A )
+            aq_dev->res.intrptLocalAddr = aq_dev->res.directVirt + 0x304;
+
+        if( aq_dev->device_id==PCI_DEVICE_ID_M9710A )
+            aq_dev->dma_chan_addr[0] = aq_dev->dma_chan_addr[3] = DMA_CHAN_NONE;
+
+    }
+    else // PCI_DEVICE_ID_U5303A or PCI_DEVICE_ID_U5309A
+    {
+        aq_dev->ctrl_int_addr    = aq_dev->res.directVirt + 0x280000;
+        aq_dev->dma_chan_addr[0] = aq_dev->res.directVirt + 0x080000;
+        aq_dev->dma_chan_addr[1] = DMA_CHAN_NONE;
+        aq_dev->dma_chan_addr[2] = DMA_CHAN_NONE;
+        aq_dev->dma_chan_addr[3] = DMA_CHAN_NONE;
+        aq_dev->res.intrptLocalAddr = aq_dev->res.directVirt + 0x200304;
+    }
+d651 1
+a651 1
+        pci_write_config_word( pci_dev, PCI_CR_OFFSET, value&~PCI_CR_INTERRUPT_DISABLE_BIT );
+d654 5
+a658 1
+    if( pci_dev->device==PCI_DEVICE_ID_M9203Ab
+d662 1
+a662 1
+          || pci_dev->device==PCI_DEVICE_ID_M9710A )
+d665 1
+a665 36
+    pci_set_drvdata(pci_dev, aq_dev);
+
+    if (dbgl&DINIT) printk(ACQRS_INFO "  Interrupt irq %d.\n", pci_dev->irq);
+
+    if (!lazyirq)
+    {
+        retval = agmodinst_request_irq(aq_dev);
+        if (retval)
+            goto fail_dma;
+    }
+
+    // Make it visible to open(), in the first free slot.
+    mutex_lock(&aq_devices_lock);
+    for (dev_num = 0 ; dev_num < aq_drv.max_devices ; ++dev_num)
+        if (aq_drv.devices[dev_num] == NULL)
+            break;
+
+    if (dev_num >= aq_drv.max_devices)
+    {
+        mutex_unlock(&aq_devices_lock);
+        printk(ACQRS_ERR "Cannot drive more than %d devices. Use maxdev=<N> when loading module.\n", aq_drv.max_devices);
+        retval = -EIO;
+        goto fail_irq;
+    }
+
+    aq_dev->dev_num = dev_num;
+    snprintf(aq_dev->res.name, DDR_NAME_SIZE, "agmodinst device %d: %04x:%04x, slot %d, bus %d", aq_dev->dev_num, \
+            pci_dev->vendor, pci_dev->device, PCI_SLOT(pci_dev->devfn), pci_dev->bus->number);
+
+    aq_drv.devices[dev_num] = aq_dev;
+    if (dev_num >= aq_drv.nbr_devices)
+        aq_drv.nbr_devices = dev_num + 1;
+    nbrdev = aq_drv.nbr_devices;
+    mutex_unlock(&aq_devices_lock);
+
+    printk(ACQRS_INFO "Device %d ready: irq %d, minor %d.\n", dev_num, aq_dev->res.interrupt, dev_num + 1);
+a667 20
+
+fail_irq:
+    agmodinst_free_irq(aq_dev);
+fail_dma:
+    agmodinst_free_dma(&aq_dev->dma_0);
+    agmodinst_free_dma(&aq_dev->dma_1);
+    iounmap((void __iomem *)(unsigned long)aq_dev->res.directVirt);
+fail_unmap0:
+    iounmap((void __iomem *)(unsigned long)aq_dev->res.controlVirt);
+fail_region1:
+    pci_release_region(pci_dev, index_to_direct);
+fail_region0:
+    pci_release_region(pci_dev, 0);
+fail_disable:
+    pci_disable_device(pci_dev);
+fail_free:
+    pci_set_drvdata(pci_dev, NULL);
+    kfree(aq_dev);
+
+    return retval;
+d674 2
+a675 2
+    struct agmodinst_device *aq_dev = pci_get_drvdata(pci_dev);
+    int still_open;
+d677 2
+a678 1
+    if(dbgl&DINIT) printk(ACQRS_INFO "Removing PCI device %s.\n", pci_name(pci_dev));
+d680 1
+a680 2
+    if (aq_dev == NULL)
+        return;
+d682 1
+a682 5
+    // No new open() from here on.
+    mutex_lock(&aq_devices_lock);
+    aq_drv.devices[aq_dev->dev_num] = NULL;
+    still_open = (aq_dev->dev != 0);
+    mutex_unlock(&aq_devices_lock);
+d684 1
+a684 5
+    // Waits for a running transfer. The next one is refused.
+    mutex_lock(&aq_dev->dma_lock);
+    WRITE_ONCE(aq_dev->gone, 1);
+
+    if (aq_dev->touched)
+d686 1
+a686 4
+        // Mask the interrupts of the card, which outlive the handler otherwise.
+        WRITE_REG32(aq_dev->ctrl_int_addr, REG_INT_DMA_EN_CLEAR, INT_DMA_ENABLE_MASK);
+        WRITE_REG32(aq_dev->ctrl_int_addr, REG_INT_GP_EN_CLEAR, INT_GP_ENABLE);
+        (void)READ_REG32(aq_dev->ctrl_int_addr, REG_INT_DMA_STATUS);
+d688 8
+d697 11
+a707 3
+    agmodinst_free_irq(aq_dev);
+    pci_clear_master(pci_dev);
+    mutex_unlock(&aq_dev->dma_lock);
+d709 1
+a709 2
+    wake_up_all(&aq_dev->wait_acq);
+    wake_up_all(&aq_dev->wait_proc);
+d711 2
+a712 2
+    agmodinst_free_dma(&aq_dev->dma_0);
+    agmodinst_free_dma(&aq_dev->dma_1);
+d714 9
+a722 4
+    pci_release_region(pci_dev, aq_dev->index_to_direct);
+    pci_release_region(pci_dev, 0);
+    pci_set_drvdata(pci_dev, NULL);
+    pci_disable_device(pci_dev);
+a723 6
+    if (still_open)
+    {
+        // A process still has the device open and may be inside an ioctl. Keep the structure and
+        // the register mapping forever, rather than have it use freed memory.
+        printk(ACQRS_WARNING "Device %s removed while open.\n", pci_name(pci_dev));
+        return;
+d726 1
+a726 3
+    iounmap((void __iomem *)(unsigned long)aq_dev->res.controlVirt);
+    iounmap((void __iomem *)(unsigned long)aq_dev->res.directVirt);
+    kfree(aq_dev);
+a750 1
+    int retval;
+a754 4
+    // On the general node (minor 0), private_data is not a struct agmodinst_device.
+    if( filp->private_data==NULL || filp->private_data==&aq_drv )
+        return -ENODEV;
+
+a756 3
+    if( aq_dev->gone || aq_dev->res.directPhys==0 )
+        return -ENODEV;
+
+d763 3
+a765 5
+    // vm_iomap_memory() takes vm_pgoff as an offset into the area: it has to stay 0.
+    vma->vm_page_prot = pgprot_noncached(vma->vm_page_prot);
+    retval = vm_iomap_memory(vma, aq_dev->res.directPhys, aq_dev->res.directSize);
+    if (retval)
+        return retval;
+d772 1

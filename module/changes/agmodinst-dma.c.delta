@@ -1,0 +1,542 @@
+a24 2
+#include <linux/sched/signal.h>
+#include <linux/dma-mapping.h>
+a47 3
+// Prameter defined in agmodinst-init.c: how long to wait for a DMA block to complete.
+extern int dma_timeout_ms;
+
+d70 22
+a91 1
+#define MAXNBRDESC AGMODINST_MAX_PAGES
+d94 1
+a94 3
+// Pins the user pages, maps them, and fills the descriptor block. On failure nothing is left pinned
+// or mapped, and the transfer must not be started nor cleaned.
+static int agmodinst_dma_setup( struct agmodinst_device * aq_dev, struct agmodinst_dma * dma, u32 local_addr, size_t addr, size_t size )
+d98 1
+a98 2
+    long nbr_pages_needed;
+    long nbr_pages;
+a102 1
+    dma->nbr_pages = 0;
+d104 9
+a112 2
+    if (size == 0 || addr + size < addr)
+        return -EINVAL;
+d114 6
+a119 10
+    nbr_pages_needed = ((addr + size - 1) / PAGE_SIZE) - (addr / PAGE_SIZE) + 1;
+    if (nbr_pages_needed > AGMODINST_MAX_PAGES)
+        return -EINVAL;
+
+    /* pin, not get: these pages are written by the card. */
+    mmap_read_lock(current->mm);
+    nbr_pages = pin_user_pages(addr, nbr_pages_needed, FOLL_WRITE, dma->pages);
+    mmap_read_unlock(current->mm);
+
+    if (nbr_pages != nbr_pages_needed)
+d121 3
+a123 4
+        printk(ACQRS_ERR "pin_user_pages failed: %ld pages out of %ld.\n", nbr_pages, nbr_pages_needed);
+        if (nbr_pages > 0)
+            unpin_user_pages(dma->pages, nbr_pages);
+        return nbr_pages < 0 ? nbr_pages : -EFAULT;
+d126 2
+a127 4
+    dma->nbr_pages = nbr_pages;
+
+    if(dbgl&DDMA) printk(ACQRS_INFO "DMA BOTH Setup dest %#018zx size %#010zx pages %d\n", \
+                                    dma->addr, dma->size, dma->nbr_pages);
+d133 1
+a133 2
+        unpin_user_pages(dma->pages, dma->nbr_pages);
+        dma->nbr_pages = 0;
+d146 4
+a152 6
+    /* Unmap first: with a bounce buffer, this is what copies the data into the pages. */
+    free_dma_desc(aq_dev, dma, dest);
+
+    unpin_user_pages_dirty_lock( dma->pages, dma->nbr_pages, set_dirty );
+    dma->nbr_pages = 0;
+
+d401 1
+a401 1
+static int agmodinst_dma_chan_ok( struct agmodinst_device * aq_dev, u32 dma_index )
+d403 4
+a406 2
+    return dma_index < ARRAY_SIZE(aq_dev->dma_chan_addr) && aq_dev->dma_chan_addr[dma_index] != DMA_CHAN_NONE;
+}
+d408 3
+d412 2
+a413 59
+//////////////////////////////////////////////////////////////////////////////////////////
+static u32 agmodinst_dma_iolibs_index( u32 local_addr )
+{
+    u32 local_offset = local_addr & 0xfff00000;
+
+    return local_offset == 0x00400000 ? 0
+         : local_offset == 0x00500000 ? 1
+         : local_offset == 0x00600000 ? 2
+         : local_offset == 0x00700000 ? 3
+         :                              0;
+}
+
+
+//////////////////////////////////////////////////////////////////////////////////////////
+// Size of the next block: up to nbrDesc pages, the first one being possibly partial.
+static size_t agmodinst_dma_block_size( size_t addr, size_t size_left )
+{
+    int const nbrDesc = ( maxdmadesc<=0 || maxdmadesc>MAXNBRDESC ) ? MAXNBRDESC : maxdmadesc;
+    size_t const page_offset = addr&~PAGE_MASK;
+
+    return page_offset+size_left>nbrDesc*PAGE_SIZE ? nbrDesc*PAGE_SIZE-page_offset : size_left;
+}
+
+
+//////////////////////////////////////////////////////////////////////////////////////////
+static void agmodinst_dma_iolibs_benchmark( struct agmodinst_device * aq_dev, u32 dma_index )
+{
+    size_t const chan = aq_dev->dma_chan_addr[dma_index];
+
+    u32 wordsCountL  = READ_REG32(chan, REG_BENCHMARK_WORDS_COUNT_L);
+    u32 wordsCountH  = READ_REG32(chan, REG_BENCHMARK_WORDS_COUNT_H);
+    u32 startsCount  = READ_REG32(chan, REG_BENCHMARK_STARTS_COUNT);
+    u32 intToStart   = READ_REG32(chan, REG_BENCHMARK_INT_TO_START);
+    u32 descReadTime = READ_REG32(chan, REG_BENCHMARK_DESC_READ_TIME);
+    u32 descCount    = READ_REG32(chan, REG_BENCHMARK_DESC_COUNT);
+    u32 startToIntL  = READ_REG32(chan, REG_BENCHMARK_START_TO_INT_L);
+    u32 startToIntH  = READ_REG32(chan, REG_BENCHMARK_START_TO_INT_H);
+    u32 startToStopL = READ_REG32(chan, REG_BENCHMARK_START_TO_STOP_L);
+    u32 startToStopH = READ_REG32(chan, REG_BENCHMARK_START_TO_STOP_H);
+
+    printk(ACQRS_INFO "DMA BENCHMARK words:%llu starts:%u\n", (((u64)wordsCountH)<<32)+wordsCountL, startsCount);
+    printk(ACQRS_INFO "DMA BENCHMARK descs:%u readtime:%u\n", descCount, descReadTime);
+    printk(ACQRS_INFO "DMA BENCHMARK int to start:%u\n", intToStart);
+    printk(ACQRS_INFO "DMA BENCHMARK start to int:%llu\n", (((u64)startToIntH)<<32)+startToIntL);
+    printk(ACQRS_INFO "DMA BENCHMARK start to stop:%llu\n", (((u64)startToStopH)<<32)+startToStopL);
+
+}
+
+
+//////////////////////////////////////////////////////////////////////////////////////////
+// The second register set (dma_odd) only exists on cores with the autostart feature.
+static void agmodinst_dma_iolibs_start( struct agmodinst_device * aq_dev, struct agmodinst_dma * dma, u32 local_addr, u32 dma_index, u32 dma_odd )
+{
+    size_t const chan = aq_dev->dma_chan_addr[dma_index];
+    u32 const bank = dma_odd ? 0x18 : 0;
+    u32 value;
+
+    if(dbgl&DDMA) printk(ACQRS_INFO "DMA IOLS Start dest %#018zx size %#010zx desc %pad pages %d odd %d\n", \
+                                    dma->addr, dma->size, &dma->desc_addr, dma->nbr_pages, dma_odd);
+d416 1
+a416 1
+    WRITE_REG32(chan, bank + REG_DMA_CONTROL, 0x0);
+d418 4
+a421 4
+    /* Write DMA local and target addresses */
+    WRITE_REG32(chan, bank + REG_DMA_LOCAL_ADDR, local_addr);
+    WRITE_REG32(chan, bank + REG_DMA_HOST_ADDR_LO, lower_32_bits(dma->desc_addr));
+    WRITE_REG32(chan, bank + REG_DMA_HOST_ADDR_HI, upper_32_bits(dma->desc_addr));
+d424 1
+a424 1
+    WRITE_REG32(chan, bank + REG_DMA_TRANSFER_SIZE, dma->size);
+d428 1
+a428 1
+    WRITE_REG32(chan, bank + REG_DMA_CONTROL, value);
+d432 1
+a432 1
+    WRITE_REG32(chan, bank + REG_DMA_CONTROL, value);
+a437 2
+// Returns 0 when the completion interrupt was handled, -ETIME otherwise. Signals do not end the
+// wait: the card is writing to pages that belong to the process.
+d440 7
+a446 3
+    unsigned long const duration = msecs_to_jiffies(clamp(dma_timeout_ms, 20, 60000)) + 1;
+    unsigned long flags;
+    int waiting;
+d448 5
+a452 1
+    if(dbgl&DDMA) printk(ACQRS_INFO "DMA IOLS Wait duration %lu\n", duration);
+a453 2
+    /* Tell the handler which transfer is waiting before enabling the interrupt. */
+    spin_lock_irqsave(&aq_dev->irq_lock, flags);
+d455 5
+a459 3
+    aq_dev->dma_wait = dma;
+    aq_dev->dma_armed = 1;
+    spin_unlock_irqrestore(&aq_dev->irq_lock, flags);
+d462 1
+a462 1
+    WRITE_REG32(aq_dev->ctrl_int_addr, REG_INT_DMA_EN_SET, 1 << dma_index);
+d464 3
+a466 1
+    wait_event_timeout(aq_dev->wait_dma, READ_ONCE(dma->flag_waiting) == 0, duration);
+d468 5
+a472 5
+    spin_lock_irqsave(&aq_dev->irq_lock, flags);
+    waiting = dma->flag_waiting;
+    aq_dev->dma_armed = 0;
+    aq_dev->dma_wait = NULL;
+    spin_unlock_irqrestore(&aq_dev->irq_lock, flags);
+d475 19
+a493 1
+        agmodinst_dma_iolibs_benchmark(aq_dev, dma_index);
+d495 1
+a495 1
+    return waiting ? -ETIME : 0;
+d500 1
+a500 4
+// A transfer did not complete. The abort bit is written, but nothing documents how to see that
+// the engine really stopped. As its pages are about to be given back, cut the card off from host
+// memory, and refuse any other DMA until the module is loaded again.
+static void agmodinst_dma_iolibs_timeout( struct agmodinst_device * aq_dev, struct agmodinst_dma * dma, u32 dma_index, int autostart_core )
+d502 3
+a504 3
+    size_t const chan = aq_dev->dma_chan_addr[dma_index];
+    u32 const abort = ( DMA_CONTROL_SG | DMA_CONTROL_FROM | DMA_CONTROL_BAR1 | DMA_CONTROL_ABORT );
+    u16 command = 0;
+d506 2
+a507 5
+    printk(ACQRS_ERR "DMA TIMEOUT on %s: status %#010x int %#010x\n", pci_name(aq_dev->pci_dev),
+           READ_REG32(chan, REG_DMA_STATUS), READ_REG32(aq_dev->ctrl_int_addr, REG_INT_DMA_STATUS));
+    if (autostart_core)
+        printk(ACQRS_ERR "DMA TIMEOUT odd status %#010x\n", READ_REG32(chan, REG_DMA_STATUS + 0x18));
+    printk(ACQRS_ERR "DMA TIMEOUT size %#zx desc %pad pages %d\n", dma->size, &dma->desc_addr, dma->nbr_pages);
+d510 5
+a514 3
+    WRITE_REG32(chan, REG_DMA_CONTROL, abort);
+    if (autostart_core)
+        WRITE_REG32(chan, REG_DMA_CONTROL + 0x18, abort);
+d517 2
+a518 14
+    WRITE_REG32(aq_dev->ctrl_int_addr, REG_INT_DMA_EN_CLEAR, 1 << dma_index);
+    WRITE_REG32(aq_dev->ctrl_int_addr, REG_INT_DMA_STATUS, 1 << dma_index);
+
+    /* No new memory request after this. The reads below come back behind the writes that the card
+     * had already sent, so that these are finished when the pages are released. */
+    aq_dev->dma_dead = 1;
+    pci_clear_master(aq_dev->pci_dev);
+    aq_dev->master_on = 0;
+    pci_read_config_word(aq_dev->pci_dev, PCI_COMMAND, &command);
+    (void)READ_REG32(chan, REG_DMA_STATUS);
+    msleep(20);
+    (void)READ_REG32(chan, REG_DMA_STATUS);
+
+    printk(ACQRS_ERR "DMA is now disabled (command %#06x). Reload the module, or better power cycle, to use it again.\n", command);
+a523 2
+// Transfers with a single register set: the next block is prepared while the current one runs,
+// but it is started only after the current one has completed.
+d526 1
+a526 2
+    u32 const dma_index = agmodinst_dma_iolibs_index( local_addr );
+    size_t const addr_first = (size_t)dest;
+d528 6
+a538 2
+    int next_status = 0;
+    int retval;
+d540 5
+a544 2
+    if (!agmodinst_dma_chan_ok( aq_dev, dma_index ))
+        return -EINVAL;
+a548 9
+    retval = agmodinst_dma_setup( aq_dev, dma_this, local_addr, addr_first, agmodinst_dma_block_size(addr_first, size) );
+    if (retval)
+        return retval;
+
+    /* Nothing is in flight here: drop a completion left by a previous user of the card. It would
+     * end the first wait while the card is still writing. */
+    WRITE_REG32(aq_dev->ctrl_int_addr, REG_INT_DMA_EN_CLEAR, 1 << dma_index);
+    WRITE_REG32(aq_dev->ctrl_int_addr, REG_INT_DMA_STATUS, 1 << dma_index);
+
+d558 5
+a562 1
+    for (;;)
+d564 12
+a575 2
+        agmodinst_dma_iolibs_start( aq_dev, dma_this, local_addr, dma_index, 0 );
+        size_done += dma_this->size;
+d577 1
+a577 4
+        if (dma_prev!=NULL)
+            agmodinst_dma_clean( aq_dev, dma_prev, 1 );
+        dma_prev = NULL;
+        dma_next = NULL;
+d579 1
+a579 1
+        if (size_done<size)
+d581 5
+d588 2
+a589 5
+            next_status = fatal_signal_pending(current) ? -EINTR :
+                          agmodinst_dma_setup( aq_dev, dma_next, local_addr, addr_first + size_done,
+                                               agmodinst_dma_block_size(addr_first + size_done, size - size_done) );
+            if (next_status)
+                dma_next = NULL;
+d592 1
+a592 2
+        retval = agmodinst_dma_iolibs_wait( aq_dev, dma_this, dma_index );
+        if (retval)
+d594 6
+a599 5
+            agmodinst_dma_iolibs_timeout( aq_dev, dma_this, dma_index, 0 );
+            agmodinst_dma_clean( aq_dev, dma_this, 1 );
+            if (dma_next!=NULL)
+                agmodinst_dma_clean( aq_dev, dma_next, 0 );
+            return retval;
+a601 3
+        if (dma_next==NULL)
+            break;
+
+d604 2
+d607 1
+d609 5
+a613 1
+    agmodinst_dma_clean( aq_dev, dma_this, 1 );
+a617 1
+        agmodinst_dma_iolibs_benchmark(aq_dev, dma_index);
+d620 94
+a713 1
+    return next_status;
+a717 2
+// Transfers with two register sets: the next block is queued in the other set while the current
+// one runs, and the card chains them. Two blocks can thus be in flight.
+d720 8
+a727 2
+    u32 const dma_index = agmodinst_dma_iolibs_index( local_addr );
+    size_t const addr_first = (size_t)dest;
+d734 1
+a735 2
+    int next_status = 0;
+    int retval;
+d737 5
+a741 2
+    if (!agmodinst_dma_chan_ok( aq_dev, dma_index ))
+        return -EINVAL;
+a745 9
+    retval = agmodinst_dma_setup( aq_dev, dma_this, local_addr, addr_first, agmodinst_dma_block_size(addr_first, size) );
+    if (retval)
+        return retval;
+
+    /* Nothing is in flight here: drop a completion left by a previous user of the card. It would
+     * end the first wait while the card is still writing. */
+    WRITE_REG32(aq_dev->ctrl_int_addr, REG_INT_DMA_EN_CLEAR, 1 << dma_index);
+    WRITE_REG32(aq_dev->ctrl_int_addr, REG_INT_DMA_STATUS, 1 << dma_index);
+
+d752 4
+a755 2
+    agmodinst_dma_iolibs_start( aq_dev, dma_this, local_addr, dma_index, dma_odd );
+    size_done = dma_this->size;
+d757 3
+a759 1
+    for (;;)
+d761 9
+a769 4
+        if (dma_prev!=NULL)
+            agmodinst_dma_clean( aq_dev, dma_prev, 1 );
+        dma_prev = NULL;
+        dma_next = NULL;
+d771 1
+a771 1
+        if (size_done<size)
+d773 5
+d780 10
+a789 8
+            next_status = fatal_signal_pending(current) ? -EINTR :
+                          agmodinst_dma_setup( aq_dev, dma_next, local_addr, addr_first + size_done,
+                                               agmodinst_dma_block_size(addr_first + size_done, size - size_done) );
+            if (next_status)
+            {
+                dma_next = NULL;
+            }
+            else
+d791 2
+a792 2
+                agmodinst_dma_iolibs_start( aq_dev, dma_next, local_addr, dma_index, !dma_odd );
+                size_done += dma_next->size;
+a793 1
+        }
+a794 8
+        retval = agmodinst_dma_iolibs_wait( aq_dev, dma_this, dma_index );
+        if (retval)
+        {
+            agmodinst_dma_iolibs_timeout( aq_dev, dma_this, dma_index, 1 );
+            agmodinst_dma_clean( aq_dev, dma_this, 1 );
+            if (dma_next!=NULL)
+                agmodinst_dma_clean( aq_dev, dma_next, 1 );
+            return retval;
+a796 3
+        if (dma_next==NULL)
+            break;
+
+d799 2
+d802 1
+d804 1
+d806 5
+a810 1
+    agmodinst_dma_clean( aq_dev, dma_this, 1 );
+a814 1
+        agmodinst_dma_iolibs_benchmark(aq_dev, dma_index);
+d817 22
+a838 1
+    return next_status;
+d942 1
+a943 1
+    irqreturn_t result = IRQ_NONE;
+d954 3
+a956 1
+    /* All ones: the card does not answer (powered down, in reset, or off the bus). */
+d958 3
+d962 1
+d964 3
+a966 1
+    dma_int &= INT_DMA_ENABLE_MASK;
+d968 1
+a968 1
+    if ( dma_int != 0 ) /* Treat a DMA interrupt */
+d970 13
+a982 1
+        int completed = 0;
+d984 1
+a984 1
+        if(dbgl&DINT) printk(ACQRS_INFO "DMA IOLS Interrupt %#010x on device(%s).\n", dma_int, pci_name(aq_dev->pci_dev));
+d986 1
+a986 1
+        spin_lock(&aq_dev->irq_lock);
+d988 1
+a988 23
+        /* Disable DMA interrupt at the level of the global interrupt */
+        WRITE_REG32(aq_dev->ctrl_int_addr, REG_INT_DMA_EN_CLEAR, dma_int);
+
+        /* When no transfer is waiting (shared line, or state left by a previous user of the card)
+         * the status is kept: a transfer that is about to wait needs it. */
+        if (aq_dev->dma_armed && aq_dev->dma_wait != NULL)
+        {
+            WRITE_REG32(aq_dev->ctrl_int_addr, REG_INT_DMA_STATUS, dma_int);
+
+            WRITE_ONCE(aq_dev->dma_wait->flag_waiting, 0);
+            aq_dev->dma_armed = 0;
+            completed = 1;
+        }
+
+        spin_unlock(&aq_dev->irq_lock);
+
+        /* Otherwise leave IRQ_NONE: if the card keeps the line asserted, the kernel has to be able
+         * to detect it and to shut the line down. */
+        if (completed)
+        {
+            wake_up(&aq_dev->wait_dma);
+            result = IRQ_HANDLED;
+        }
+d997 1
+a997 1
+            if(dbgl&DINT) printk(ACQRS_INFO "GP Interrupt %#010x on device(%s).\n", gp_int, pci_name(aq_dev->pci_dev));
+a1003 1
+            result = IRQ_HANDLED;
+d1005 7
+d1015 3
+a1017 1
+    return result;
+d1583 6
+a1588 2
+    struct device *dev = &aq_dev->pci_dev->dev;
+    int page;
+d1590 8
+a1597 3
+    /* Unmap exactly what was mapped, not what the descriptors say. */
+    for (page = 0 ; page < dma->nbr_mapped ; ++page)
+        dma_unmap_page(dev, dma->page_addr[page], dma->page_len[page], DMA_FROM_DEVICE);
+d1599 10
+a1608 1
+    dma->nbr_mapped = 0;
+d1610 1
+a1610 2
+    if (dma->desc_mapped)
+        dma_unmap_single(dev, dma->desc_addr, PAGE_SIZE, DMA_TO_DEVICE);
+d1612 1
+a1612 1
+    dma->desc_mapped = 0;
+d1614 1
+a1614 1
+    return 0;
+a1617 1
+// One descriptor per page. The 'optdesc' parameter is ignored for these devices.
+d1620 4
+a1623 1
+    struct device *dev = &aq_dev->pci_dev->dev;
+d1625 3
+a1627 3
+    unsigned long offset = (unsigned long)dest % PAGE_SIZE;
+    size_t length = size;
+    int page;
+d1629 2
+a1630 2
+    BUILD_BUG_ON(sizeof(struct dma_desc_dev_iolibs) != 32);
+    BUILD_BUG_ON(sizeof(struct dma_desc_dev_iolibs) * AGMODINST_MAX_PAGES > DMA_DESC_SIZE);
+d1632 2
+a1633 2
+    dma->nbr_mapped = 0;
+    dma->desc_mapped = 0;
+d1635 2
+a1636 3
+    dma->desc_addr = dma_map_single(dev, dma_desc, PAGE_SIZE, DMA_TO_DEVICE);
+    if (dma_mapping_error(dev, dma->desc_addr))
+        return -ENOMEM;
+d1638 1
+a1638 1
+    dma->desc_mapped = 1;
+d1640 4
+a1643 1
+    dma_sync_single_for_cpu(dev, dma->desc_addr, PAGE_SIZE, DMA_TO_DEVICE);
+d1645 1
+a1645 1
+    for (page = 0 ; page < dma->nbr_pages ; ++page)
+d1647 14
+a1660 3
+        u32 const dma_size = min_t(size_t, length, PAGE_SIZE - offset);
+        int const last = (page == dma->nbr_pages - 1);
+        dma_addr_t dma_addr;
+d1662 5
+a1666 2
+        dma_addr = dma_map_page(dev, dma->pages[page], offset, dma_size, DMA_FROM_DEVICE);
+        if (dma_mapping_error(dev, dma_addr))
+d1668 5
+a1672 3
+            printk(ACQRS_ERR "Cannot map page %d for DMA.\n", page);
+            free_dma_desc_dev_iolibs(aq_dev, dma, dest);
+            return -ENOMEM;
+d1674 11
+d1686 13
+a1698 3
+        dma->page_addr[page] = dma_addr;
+        dma->page_len[page]  = dma_size;
+        dma->nbr_mapped      = page + 1;
+d1700 1
+a1700 5
+        dma_desc[page].dest    = cpu_to_le64(dma_addr);
+        dma_desc[page].size    = cpu_to_le32(dma_size);
+        dma_desc[page].next    = cpu_to_le64(last ? 0x01 : dma->desc_addr + sizeof(struct dma_desc_dev_iolibs)*(page+1));
+        dma_desc[page].unused  = 0;
+        dma_desc[page].unused2 = 0;
+d1702 1
+a1702 2
+        if(dbgl&DDSC) printk(ACQRS_INFO "DMA deviolibs DescRd %3d dest %#018llx size %#010x last %d\n", page, \
+                (unsigned long long)dma_addr, dma_size, last);
+d1704 2
+a1705 2
+        length -= dma_size;
+        offset = 0;
+d1709 14
+a1722 2
+    /* The descriptors have to cover the transfer size that is written to the card. */
+    if (WARN_ON_ONCE(length != 0))
+d1724 4
+a1727 2
+        free_dma_desc_dev_iolibs(aq_dev, dma, dest);
+        return -EINVAL;
+d1730 1
+a1730 1
+    dma_sync_single_for_device(dev, dma->desc_addr, PAGE_SIZE, DMA_TO_DEVICE);
+d1732 1
+a1732 1
+    return 0;
+d1734 1

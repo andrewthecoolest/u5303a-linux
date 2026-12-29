@@ -1,0 +1,69 @@
+a24 5
+#include <linux/fs.h>
+#include <linux/io.h>
+#include <linux/mutex.h>
+#include <linux/spinlock.h>
+
+a26 17
+// linux/fs.h stopped advertising these in 5.9; the interfaces themselves are still there.
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(5,9,0)
+#ifndef HAVE_UNLOCKED_IOCTL
+#define HAVE_UNLOCKED_IOCTL 1
+#endif
+#ifndef HAVE_COMPAT_IOCTL
+#define HAVE_COMPAT_IOCTL 1
+#endif
+#endif
+
+// ioremap_nocache() was removed in 5.6. On x86 ioremap() has the same (UC-) semantics.
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(5,6,0)
+#ifndef ioremap_nocache
+#define ioremap_nocache ioremap
+#endif
+#endif
+
+a126 5
+
+    dma_addr_t *   page_addr;   // bus address of every mapped page, as returned by dma_map_page()
+    u32 *          page_len;    // and the length it was mapped with
+    int            nbr_mapped;
+    int            desc_mapped;
+a128 6
+// One descriptor per page, 32 bytes per descriptor, one PAGE_SIZE descriptor block.
+#define AGMODINST_MAX_PAGES 128
+
+// Marks a DMA channel that does not exist on this model.
+#define DMA_CHAN_NONE ((size_t)-1)
+
+a160 8
+    struct mutex dma_lock;  // serializes DMA transfers and IRQ (de)registration
+    spinlock_t   irq_lock;  // protects dma_wait, dma_armed and flag_waiting against the handler
+    int          dma_armed; // a transfer is waiting for its completion interrupt
+    int          dma_dead;  // a transfer timed out; bus mastering is off, no more DMA
+    int          master_on; // pci_set_master() was done
+    int          touched;   // device was opened, so its registers may have been programmed
+    int          gone;      // device was removed while still open
+
+a350 5
+int agmodinst_dma_read(struct agmodinst_device* aq_dev, u32 local_addr, void __user *dest, size_t size);
+int agmodinst_dma_read_dual(struct agmodinst_device* aq_dev, u32 local_addr, void __user *dest, size_t size);
+int agmodinst_dma_read_iolibs(struct agmodinst_device* aq_dev, u32 local_addr, void __user *dest, size_t size);
+int agmodinst_dma_read_iolibs_autostart(struct agmodinst_device* aq_dev, u32 local_addr, void __user *dest, size_t size);
+
+d358 2
+a359 8
+// readl/writel order the access against normal memory. The former volatile accesses did not stop
+// the compiler from moving descriptor writes after the register write that starts the DMA.
+// As before, the offset is rounded down to a multiple of 4.
+#define REG32_PTR(addr, offset) \
+            ((void __iomem *)(unsigned long)((addr) + ((offset) & ~3UL)))
+
+#define READ_REG32(addr, offset)         readl(REG32_PTR(addr, offset))
+#define WRITE_REG32(addr, offset, value) writel((value), REG32_PTR(addr, offset))
+d361 2
+a362 5
+// True if the 32 bit register at this offset is inside a BAR of this size.
+static inline bool agmodinst_reg_ok(u64 bar_size, u64 offset)
+{
+    return (offset & ~3ULL) + 4 <= bar_size;
+}

@@ -1,0 +1,356 @@
+a24 2
+#include <linux/sched/signal.h>
+#include <linux/uaccess.h>
+d34 3
+a36 34
+// Bounds of the register accesses. The offsets come from user space.
+#define DIRECT_OK(aq_dev, offset)  agmodinst_reg_ok((aq_dev)->res.directSize, (offset))
+#define CONTROL_OK(aq_dev, offset) agmodinst_reg_ok((aq_dev)->res.controlSize, (offset))
+
+
+//////////////////////////////////////////////////////////////////////////////////////////
+// To be called in loops whose length is given by user space.
+static int agmodinst_loop_check(u32 n)
+{
+    if ((n & 0x3ff) == 0x3ff)
+    {
+        cond_resched();
+        if (fatal_signal_pending(current))
+            return -EINTR;
+    }
+
+    return 0;
+}
+
+
+//////////////////////////////////////////////////////////////////////////////////////////
+// Request the interrupt on first use (lazyirq), or if it is missing.
+static int agmodinst_need_irq(struct agmodinst_device *aq_dev)
+{
+    int retval;
+
+    if (mutex_lock_killable(&aq_dev->dma_lock))
+        return -EINTR;
+
+    retval = aq_dev->gone ? -ENODEV : agmodinst_request_irq(aq_dev);
+    mutex_unlock(&aq_dev->dma_lock);
+
+    return retval;
+}
+a46 1
+    DDrLinuxIO io;
+d48 9
+d58 2
+a59 7
+    if (copy_from_user(&io, user_io, sizeof(io)))
+        return -EFAULT;
+
+    ioop.in_buf = (u32 __user *)(unsigned long)io.inBufferP;
+    ioop.in_size = io.nInBufferSize;
+    ioop.out_buf = (u32 __user *)(unsigned long)io.outBufferP;
+    ioop.out_size = io.nOutBufferSize;
+d64 2
+a65 4
+    if (io.bytesReturnedP != 0 && put_user(ioop.ret_size, (size_t __user *)(unsigned long)io.bytesReturnedP))
+        return -EFAULT;
+    if (put_user(ioop.err_code, &user_io->errorCode))
+        return -EFAULT;
+a77 1
+    DDrLinuxIO_x32 io;
+d79 9
+d89 2
+a90 7
+    if (copy_from_user(&io, user_io, sizeof(io)))
+        return -EFAULT;
+
+    ioop.in_buf = (u32 __user *)(unsigned long)io.inBufferP;
+    ioop.in_size = io.nInBufferSize;
+    ioop.out_buf = (u32 __user *)(unsigned long)io.outBufferP;
+    ioop.out_size = io.nOutBufferSize;
+d95 2
+a96 4
+    if (io.bytesReturnedP != 0 && put_user(ioop.ret_size, (unsigned int __user *)(unsigned long)io.bytesReturnedP))
+        return -EFAULT;
+    if (put_user(ioop.err_code, &user_io->errorCode))
+        return -EFAULT;
+a182 3
+    if (copied != 0)
+        return -EFAULT;
+
+a221 3
+    if (copied != 0)
+        return -EFAULT;
+
+d251 1
+a251 1
+                if (index>=aq_drv.nbr_devices )
+d264 1
+a264 1
+                if (index>=aq_drv.nbr_devices )
+a314 3
+    if (aq_dev->res.intrptLocalAddr == 0)
+        return -ENXIO;
+
+a374 3
+    if (aq_dev->res.intrptLocalAddr == 0)
+        return -ENXIO;
+
+a440 3
+    if (aq_dev->res.intrptLocalAddr == 0)
+        return -ENXIO;
+
+d499 1
+a499 6
+    if (get_user(interrupt_offset, ioop->in_buf))
+        return -EFAULT;
+
+    // The registers at +0 and +DEVICE_INTERRUPTCLEAR_OFFSET are written below, and later on.
+    if ((interrupt_offset & 3) != 0 || !DIRECT_OK(aq_dev, (u64)interrupt_offset + DEVICE_INTERRUPTCLEAR_OFFSET))
+        return -EINVAL;
+a550 5
+    if (aq_dev->res.intrptLocalAddr == 0)
+        return -ENXIO;
+    if (ioop->out_size < 4)
+        return -ENOMEM;
+
+d573 2
+a574 2
+    if (get_user(local_addr, &ioop->in_buf[0]) || get_user(nbr_longs, &ioop->in_buf[1]))
+        return -EFAULT;
+d583 2
+a584 11
+        u32 value;
+
+        if (!DIRECT_OK(aq_dev, local_addr))
+            return -EINVAL;
+
+        value = READ_REG32(aq_dev->res.directVirt, local_addr);
+        if (put_user(value, ioop->out_buf++))
+            return -EFAULT;
+
+        if (agmodinst_loop_check(nLong))
+            return -EINTR;
+d601 1
+a601 2
+    void __user *dest;
+    int retval;
+d603 2
+a604 2
+    if (get_user(local_addr, &ioop->in_buf[0]) || get_user(nbr_longs, &ioop->in_buf[1]))
+        return -EFAULT;
+d619 9
+a627 15
+        u32 start, baselo, basehi, limitlo, limithi, loop_addr, nbr_longs_first;
+        u64 base, limit;
+
+        if (!DIRECT_OK(aq_dev, (u64)local_addr + 0x1c))
+            return -EINVAL;
+
+        start   = READ_REG32(aq_dev->res.directVirt, local_addr+0x04);
+        baselo  = READ_REG32(aq_dev->res.directVirt, local_addr+0x10);
+        basehi  = READ_REG32(aq_dev->res.directVirt, local_addr+0x14);
+        base    = ( ((u64)basehi)<<32 ) + baselo;
+        limitlo = READ_REG32(aq_dev->res.directVirt, local_addr+0x18);
+        limithi = READ_REG32(aq_dev->res.directVirt, local_addr+0x1c);
+        limit   = ( ((u64)limithi)<<32 ) + limitlo;
+        loop_addr = (u32)(limit - base + 1);
+        nbr_longs_first = (loop_addr - start) / sizeof(u32);
+d633 5
+a637 4
+        for (n = 0 ; n < nbr_longs ; ++n)
+        {
+            if (n == nbr_longs_first)
+                WRITE_REG32(aq_dev->res.directVirt, local_addr+0x04, 0);
+d639 2
+a640 5
+            if (put_user(READ_REG32(aq_dev->res.directVirt, local_addr), ioop->out_buf++))
+                return -EFAULT;
+            if (agmodinst_loop_check(n))
+                return -EINTR;
+        }
+a650 3
+        if (!DIRECT_OK(aq_dev, local_addr))
+            return -EINVAL;
+
+d652 1
+a652 6
+        {
+            if (put_user(READ_REG32(aq_dev->res.directVirt, local_addr), ioop->out_buf++))
+                return -EFAULT;
+            if (agmodinst_loop_check(n))
+                return -EINTR;
+        }
+d657 15
+a671 2
+    if (!agmodinst_is_dev_iolibs(aq_dev))
+        return -ENODEV;
+d673 1
+a673 2
+    if (!access_ok(dest, size))
+        return -EFAULT;
+d675 1
+a675 10
+    /* The two descriptor blocks, the wait state and the engine are shared by all the threads. */
+    if (mutex_lock_killable(&aq_dev->dma_lock))
+        return -EINTR;
+
+    if (aq_dev->gone)
+        retval = -ENODEV;
+    else if (aq_dev->dma_dead)
+        retval = -EIO;
+    else
+        retval = agmodinst_request_irq(aq_dev);
+d677 2
+a678 17
+    if (retval == 0)
+    {
+        if( aq_dev->has_dma_autostart==0xff )
+        {
+            /* Read PCIe Core Version number in register 0x802C in DPU direct area (BAR1).
+             * To be able to get the correct address, use the DMA channel address, as this
+             * allows to have the correct upper bits to DPU, and then clears the bit
+             * that offset to the control (BAR0) area.
+             */
+            size_t dma_chan_addr = aq_dev->dma_chan_addr[0] == DMA_CHAN_NONE ? aq_dev->dma_chan_addr[1] : aq_dev->dma_chan_addr[0];
+            size_t dpuBaseAddrBar1 = dma_chan_addr - 0x00080000;
+            u32 pcieCoreVersion = READ_REG32(dpuBaseAddrBar1, 0x802C);
+            u32 pcieCoreMajorVersion = ( pcieCoreVersion>>16 )&0xff;
+
+            /* All ones is not a version: the card does not answer. Do not start a DMA. */
+            if( pcieCoreVersion==0xffffffff )
+                retval = -EIO;
+d680 1
+a680 3
+                aq_dev->has_dma_autostart = ( pcieCoreMajorVersion>=3 ) ? 1 : 0;
+
+            printk(ACQRS_INFO "PCIe core version %#010x.\n", pcieCoreVersion);
+d682 1
+a682 5
+    }
+
+    if (retval == 0)
+    {
+        if (!aq_dev->master_on)
+d684 1
+a684 2
+            pci_set_master(aq_dev->pci_dev);
+            aq_dev->master_on = 1;
+a686 4
+        if( autostart && aq_dev->has_dma_autostart==1 )
+            retval = agmodinst_dma_read_iolibs_autostart(aq_dev, local_addr, dest, size);
+        else
+            retval = agmodinst_dma_read_iolibs(aq_dev, local_addr, dest, size);
+d689 1
+a689 3
+    mutex_unlock(&aq_dev->dma_lock);
+
+    return retval;
+d703 2
+a704 2
+    if (get_user(nbr_cmds, &ioop->in_buf[0]) || get_user(nbr_to_read, &ioop->in_buf[1]))
+        return -EFAULT;
+d718 2
+a719 6
+        if (get_user(cmd, &ioop->in_buf[2 + 2 * (size_t)cmd_num]) ||
+            get_user(value, &ioop->in_buf[3 + 2 * (size_t)cmd_num]))
+            return -EFAULT;
+        if (agmodinst_loop_check(cmd_num))
+            return -EINTR;
+
+a726 2
+                    if (!DIRECT_OK(aq_dev, local_addr))
+                        return -EINVAL;
+d736 2
+a737 8
+                    if (nbr_read++ >= nbr_to_read)
+                        return -ENOMEM;
+                    if (!DIRECT_OK(aq_dev, local_addr))
+                        return -EINVAL;
+                    if (put_user(READ_REG32(aq_dev->res.directVirt, local_addr), ioop->out_buf++))
+                        return -EFAULT;
+                    if (agmodinst_loop_check(n))
+                        return -EINTR;
+d741 5
+d753 5
+a757 1
+                    if (nbr_read++ >= nbr_to_read)
+d759 1
+a759 6
+                    if (!DIRECT_OK(aq_dev, local_addr))
+                        return -EINVAL;
+                    if (put_user(READ_REG32(aq_dev->res.directVirt, local_addr), ioop->out_buf++))
+                        return -EFAULT;
+                    if (agmodinst_loop_check(n))
+                        return -EINTR;
+a766 2
+                    if (!CONTROL_OK(aq_dev, local_addr))
+                        return -EINVAL;
+d774 5
+a778 1
+                    if (nbr_read++ >= nbr_to_read)
+d780 1
+a780 4
+                    if (!CONTROL_OK(aq_dev, local_addr))
+                        return -EINVAL;
+                    if (put_user(READ_REG32(aq_dev->res.controlVirt, local_addr), ioop->out_buf++))
+                        return -EFAULT;
+a787 2
+                    if ((local_addr & 3) != 0 || local_addr >= aq_dev->pci_dev->cfg_size)
+                        return -EINVAL;
+d795 3
+a797 1
+                    u32 tmp = 0;
+d799 2
+a800 1
+                    if (nbr_read++ >= nbr_to_read)
+d802 1
+a802 5
+                    if ((local_addr & 3) != 0 || local_addr >= aq_dev->pci_dev->cfg_size)
+                        return -EINVAL;
+                    pci_read_config_dword(aq_dev->pci_dev, local_addr, &tmp);
+                    if (put_user(tmp, ioop->out_buf++))
+                        return -EFAULT;
+d842 2
+a843 3
+    if (get_user(local_addr, &ioop->in_buf[0]) || /* Local address in PCI module */
+        get_user(nbr_longs, &ioop->in_buf[1]))    /* Number of longs to write */
+        return -EFAULT;
+d849 1
+a849 6
+        if (get_user(value, ioop->in_buf++))
+            return -EFAULT;
+        if (!DIRECT_OK(aq_dev, local_addr))
+            return -EINVAL;
+        if (agmodinst_loop_check(long_num))
+            return -EINTR;
+d872 2
+a873 3
+    if (get_user(local_addr, &ioop->in_buf[0]) || /* Local address in PCI module */
+        get_user(nbr_longs, &ioop->in_buf[1]))    /* Number of longs to write */
+        return -EFAULT;
+d878 1
+a878 6
+        if (get_user(value, ioop->out_buf++))
+            return -EFAULT;
+        if (!DIRECT_OK(aq_dev, local_addr))
+            return -EINVAL;
+        if (agmodinst_loop_check(long_num))
+            return -EINTR;
+a891 1
+    int retval;
+a897 3
+    if (READ_ONCE(aq_dev->gone))
+        return -ENODEV;
+
+d917 2
+a918 3
+            retval = agmodinst_need_irq(aq_dev);
+            if (retval)
+                return retval;
+d922 2
+a923 3
+            retval = agmodinst_need_irq(aq_dev);
+            if (retval)
+                return retval;
+d937 2
+d949 2
