@@ -4,7 +4,7 @@ set -euo pipefail
 cd "$(dirname "$0")"
 [ $# = 1 ] || { echo "usage: $0 <unpacked LinuxMD2-2.5.1-0.72847M folder>"; exit 2; }
 V=$1/debian-10
-MODULE=3.5.5.1 PYTHON=1.0.0
+MODULE=3.5.5.1 PYTHON=1.0.1
 VENDOR=(ktvisa_2.2.4-0.72846_amd64.deb md2-driver_2.5.9-0.72851_amd64.deb md2-firmware_2.5.9-0.72851_all.deb)
 sed "s#  #  $V/#" vendor.sha256 | sha256sum -c --quiet || { echo "STOP: these are not the expected vendor packages"; exit 1; }
 

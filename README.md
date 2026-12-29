@@ -17,7 +17,7 @@ This is an unofficial project. It is not made, supported or endorsed by Keysight
 Experimental. Developed and tested with one card in one computer.
 
 | Works | Not tested |
-| --- | --- |
+|---|---|
 | Self-calibration, both channels at 1.6 GS/s | Measurements of a real input signal |
 | DMA captures up to 100 million samples per channel, about 650 MB/s | Edge and external triggers |
 | 1 V range | 2 V range, other sample rates |
@@ -57,14 +57,14 @@ If the vendor's own `agmodinst-dkms` package was installed before, remove it fir
 The packages in `dist/` contain vendor software and must not be redistributed.
 
 | Package | Content |
-| --- | --- |
+|---|---|
 | `agmodinst-dkms` | the vendor's kernel module with the fixes from this project |
 | `python3-u5303a` | Python driver, write guard, `u5303a` and `u5303a-setup` |
 | `ktvisa`, `md2-driver`, `md2-firmware` | the vendor's packages, unchanged |
 
 ## Usage
 
-After each power-on:
+After each power-on, with no virtual machine using the card:
 
 ```
 sudo u5303a-setup
@@ -107,7 +107,7 @@ After a DMA timeout, switch the computer off completely, including the power sup
 ## Repository layout
 
 | Path | Content |
-| --- | --- |
+|---|---|
 | `build.sh`, `vendor.sha256` | package build and checksums of the vendor files |
 | `module/` | kernel module changes, as added lines and line numbers |
 | `python/` | Python driver and example |

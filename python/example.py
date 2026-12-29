@@ -5,7 +5,7 @@ from u5303a import U5303A
 with U5303A() as card:                      # U5303A(simulate=True) to try it without the card
     print(card.info())
     card.configure(range_v=1.0)
-    c = card.capture(1_000_000)[1]
+    c = card.capture(2_000_000)[1]
 
 v = c.volts - c.volts.mean()
 spectrum = np.abs(np.fft.rfft(v * np.hanning(len(v))))

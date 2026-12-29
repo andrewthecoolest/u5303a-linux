@@ -9,7 +9,7 @@
 After every power-on run `sudo u5303a-setup` first.
 Flash and EEPROM writes are blocked by /usr/lib/u5303a/guard.so: it ends Python with exit code 99.
 """
-import argparse, ctypes as C, os, sys, warnings
+import argparse, contextlib, ctypes as C, fcntl, os, sys, warnings
 from dataclasses import dataclass, field
 import numpy as np
 
@@ -19,6 +19,7 @@ INHERENT, CLASS, SPECIFIC = 1050000, 1250000, 1150000
 MODEL, FIRMWARE, SIMULATE = INHERENT + 512, INHERENT + 510, INHERENT + 5
 SERIAL, OPTIONS = SPECIFIC + 8, SPECIFIC + 23
 RECORDS, RECORD_SIZE, SAMPLE_RATE = CLASS + 13, CLASS + 14, CLASS + 15
+NODMA = "/sys/module/agmodinst/parameters/nodma"     # 0 = DMA, 2 = slow reads without DMA
 LANES, LANE_LIMIT = 16, 1000        # samples per group; codes a lane may differ from the others
 
 
@@ -98,7 +99,7 @@ def check_setup():
     hint = "run `sudo u5303a-setup` first"
     if not (os.path.exists("/dev/agmod0") and os.path.exists("/dev/agmodinst")):
         raise CardError("the card's device files do not exist: " + hint)
-    with open("/sys/module/agmodinst/parameters/nodma") as f:
+    with open(NODMA) as f:
         nodma = int(f.read())
     if nodma == 1:
         raise CardError("the module has nodma=1, which returns scrambled data: use 0 (DMA) or 2 (no DMA)")
@@ -110,13 +111,60 @@ def check_setup():
         raise CardError("the bridge's DMA fix is missing: " + hint)
 
 
+def _lock_card():
+    """Only one program at a time may use the card. The lock ends with the process."""
+    f = open(NODMA)
+    try:
+        fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        f.close()
+        raise CardError("another program or notebook has the card open: close it there first") from None
+    return f
+
+
+@contextlib.contextmanager
+def _without_dma():
+    """Self-calibration by DMA sometimes hangs the card's DMA engine, so it runs with slow reads."""
+    with open(NODMA) as f:
+        dma = int(f.read()) == 0
+    if dma:
+        try:
+            with open(NODMA, "w") as f:
+                f.write("2")
+        except PermissionError:
+            raise CardError("no permission to switch DMA off for the calibration: run the newest u5303a-setup") from None
+    try:
+        yield
+    finally:
+        if dma:
+            with open(NODMA, "w") as f:
+                f.write("0")
+
+
 class U5303A:
     def __init__(self, resource=RESOURCE, simulate=False):
         self._s = C.c_uint32(0)
         self._open = False
+        self._lock = None
         self._channels = {}
         self._size = None
         self._calibrated_for = None
+        if not simulate:
+            if not os.path.exists(NODMA):
+                raise CardError("the kernel module is not loaded: run `sudo u5303a-setup` first")
+            self._lock = _lock_card()
+        try:
+            self._start(resource, simulate)
+        except BaseException:
+            self._unlock()
+            raise
+
+    def _unlock(self):
+        if self._lock:
+            self._lock.close()
+            self._lock = None
+
+    def _start(self, resource, simulate):
         if not simulate:
             check_setup()
         self._lib = _load_library()
@@ -192,7 +240,8 @@ class U5303A:
     def calibrate(self):
         """Self-calibration, then clear the -2048 shift: change the offset once, go back, check the lanes."""
         self._size_to(160_000)
-        self._do("SelfCalibrate")
+        with contextlib.nullcontext() if self.simulated else _without_dma():
+            self._do("SelfCalibrate")
         self._calibrated_for = self._ranges()
         for _ in range(3):
             for ch, (r, o) in self._channels.items():
@@ -254,7 +303,10 @@ class U5303A:
     def close(self):
         if self._open:
             self._open = False
-            self._do("close")
+            try:
+                self._do("close")
+            finally:
+                self._unlock()
 
     def __enter__(self):
         return self

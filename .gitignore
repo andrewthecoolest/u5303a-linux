@@ -1,0 +1,23 @@
+# Built packages and the vendor download contain Keysight software: never publish them.
+/dist/
+/vendor/
+LinuxMD2*/
+*.deb
+*.rpm
+*.ko
+*.bit
+*.mcs
+*.so
+__pycache__/
+*.npz
+
+# Notebooks and local working files
+*.ipynb
+.ipynb_checkpoints/
+.jupyter/
+.jupyter_ystore.db
+/python/env/
+/python/study_ch1/
+/python/calibrated.txt
+/python/start_jupyter.sh
+/python/test.py
