@@ -1,8 +1,10 @@
 a24 2
 #include <linux/sched/signal.h>
 #include <linux/uaccess.h>
+a31 1
+extern int dma_mode;
 d34 3
-a36 34
+a36 55
 // Bounds of the register accesses. The offsets come from user space.
 #define DIRECT_OK(aq_dev, offset)  agmodinst_reg_ok((aq_dev)->res.directSize, (offset))
 #define CONTROL_OK(aq_dev, offset) agmodinst_reg_ok((aq_dev)->res.controlSize, (offset))
@@ -20,6 +22,27 @@ static int agmodinst_loop_check(u32 n)
     }
 
     return 0;
+}
+
+
+//////////////////////////////////////////////////////////////////////////////////////////
+// Remembers the read position that the user library gives to the data port, for the DMA code.
+static void agmodinst_port_write(struct agmodinst_device *aq_dev, u32 local_addr, u32 value)
+{
+    if (local_addr != DATA_PORT_ADDR + DATA_PORT_POSITION)
+        return;
+
+    aq_dev->port_addr     = DATA_PORT_ADDR;
+    aq_dev->port_position = value;
+    aq_dev->port_fresh    = 1;
+    aq_dev->port_known    = 1;
+}
+
+// Words read without DMA also move the port: the position is unknown from there on.
+static void agmodinst_port_read(struct agmodinst_device *aq_dev, u32 local_addr)
+{
+    if (local_addr == DATA_PORT_ADDR)
+        aq_dev->port_known = 0;
 }
 
 
@@ -118,13 +141,14 @@ a574 2
     if (get_user(local_addr, &ioop->in_buf[0]) || get_user(nbr_longs, &ioop->in_buf[1]))
         return -EFAULT;
 d583 2
-a584 11
+a584 12
         u32 value;
 
         if (!DIRECT_OK(aq_dev, local_addr))
             return -EINVAL;
 
         value = READ_REG32(aq_dev->res.directVirt, local_addr);
+        agmodinst_port_read(aq_dev, local_addr);
         if (put_user(value, ioop->out_buf++))
             return -EFAULT;
 
@@ -138,6 +162,10 @@ d603 2
 a604 2
     if (get_user(local_addr, &ioop->in_buf[0]) || get_user(nbr_longs, &ioop->in_buf[1]))
         return -EFAULT;
+a615 3
+    if (nbr_longs <= 2 || nodma >= 1)
+        agmodinst_port_read(aq_dev, local_addr);
+
 d619 9
 a627 15
         u32 start, baselo, basehi, limitlo, limithi, loop_addr, nbr_longs_first;
@@ -235,8 +263,12 @@ d684 1
 a684 2
             pci_set_master(aq_dev->pci_dev);
             aq_dev->master_on = 1;
-a686 4
-        if( autostart && aq_dev->has_dma_autostart==1 )
+a686 8
+        int const mode = READ_ONCE(dma_mode);
+
+        if( mode==1 || mode==2 )
+            retval = agmodinst_dma_read_iolibs_fixed(aq_dev, local_addr, dest, size, mode==2);
+        else if( autostart && aq_dev->has_dma_autostart==1 )
             retval = agmodinst_dma_read_iolibs_autostart(aq_dev, local_addr, dest, size);
         else
             retval = agmodinst_dma_read_iolibs(aq_dev, local_addr, dest, size);
@@ -260,12 +292,15 @@ a719 6
 a726 2
                     if (!DIRECT_OK(aq_dev, local_addr))
                         return -EINVAL;
+a727 1
+                    agmodinst_port_write(aq_dev, local_addr, value);
 d736 2
-a737 8
+a737 9
                     if (nbr_read++ >= nbr_to_read)
                         return -ENOMEM;
                     if (!DIRECT_OK(aq_dev, local_addr))
                         return -EINVAL;
+                    agmodinst_port_read(aq_dev, local_addr);
                     if (put_user(READ_REG32(aq_dev->res.directVirt, local_addr), ioop->out_buf++))
                         return -EFAULT;
                     if (agmodinst_loop_check(n))
@@ -275,9 +310,10 @@ d753 5
 a757 1
                     if (nbr_read++ >= nbr_to_read)
 d759 1
-a759 6
+a759 7
                     if (!DIRECT_OK(aq_dev, local_addr))
                         return -EINVAL;
+                    agmodinst_port_read(aq_dev, local_addr);
                     if (put_user(READ_REG32(aq_dev->res.directVirt, local_addr), ioop->out_buf++))
                         return -EFAULT;
                     if (agmodinst_loop_check(n))
@@ -323,6 +359,8 @@ a849 6
             return -EINVAL;
         if (agmodinst_loop_check(long_num))
             return -EINTR;
+a850 1
+        agmodinst_port_write(aq_dev, local_addr, value);
 d872 2
 a873 3
     if (get_user(local_addr, &ioop->in_buf[0]) || /* Local address in PCI module */

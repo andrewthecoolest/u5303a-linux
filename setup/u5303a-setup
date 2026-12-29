@@ -38,6 +38,7 @@ mknod -m 660 /dev/agmod0 c "$major" 1
 chgrp "${SUDO_GID:-0}" /dev/agmodinst /dev/agmod0
 # The Python driver switches DMA off while the card calibrates itself.
 chgrp "${SUDO_GID:-0}" /sys/module/agmodinst/parameters/nodma
-chmod 664 /sys/module/agmodinst/parameters/nodma
+chgrp "${SUDO_GID:-0}" /sys/module/agmodinst/parameters/dma_mode
+chmod 664 /sys/module/agmodinst/parameters/nodma /sys/module/agmodinst/parameters/dma_mode
 python3 -I -B /usr/lib/python3/dist-packages/u5303a/bridge.py apply --host-bus "$bus"
 echo "READY"

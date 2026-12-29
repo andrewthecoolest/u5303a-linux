@@ -18,19 +18,17 @@ Experimental. Developed and tested with one card in one computer.
 
 | Works | Not tested |
 |---|---|
-| Self-calibration, both channels at 1.6 GS/s | Measurements of a real input signal |
-| DMA captures up to 100 million samples per channel, about 650 MB/s | Edge and external triggers |
-| 1 V range | 2 V range, other sample rates |
-| Simulation without a card | 3.2 GS/s interleaved mode, several cards, other kernels |
-
-The packages have been built and their contents tested, but installing them with `apt` and running
-`u5303a-setup` from the installed package have not been tested yet.
+| Installation and setup from the packages | Edge and external triggers |
+| Self-calibration, both channels at 1.6 GS/s | Other sample rates |
+| DMA captures, in a 15 minute test 48,000 in a row without an error | 3.2 GS/s interleaved mode |
+| 1 V and 2 V ranges | Several cards in one computer |
+| Sine and pulse signals from a generator: 500 mVpp read within 1 % | Other computers and kernel series |
+| Simulation without a card | |
 
 ### Known issues
 
-- Self-calibration can start to fail with `Invalid segment index for record #0` after a period of normal
-  operation. The cause is not known yet.
 - The card's bridge settings are lost at every power-off, so `u5303a-setup` is needed after each power-on.
+- Only one program or notebook can use the card at a time. The Python driver refuses a second one.
 
 See [docs/FINDINGS.md](docs/FINDINGS.md) for the technical details.
 
@@ -90,9 +88,25 @@ with U5303A() as card:                  # U5303A(simulate=True) needs no card
     print(data[1].volts, data[1].rate)  # channel 1 in volts, samples per second
 ```
 
+In a notebook, open the card once with `card = U5303A()`, capture as often as needed, and call `card.close()`
+at the end.
+
 `sudo u5303a-setup --unload` unloads the kernel module.
 
-After a DMA timeout, switch the computer off completely, including the power supply, and run the setup again.
+Module versions before 3.5.5.7 had unreliable DMA (`ReadBurst failed`, `Invalid segment index`): update them. After a
+DMA timeout, switch the computer off completely, including the power supply, and run the setup again.
+
+Self-calibration may switch relays on the card. Keep the card open between captures instead of reopening it each time,
+so that it is not calibrated more often than needed.
+
+## Troubleshooting
+
+| Message | What to do |
+|---|---|
+| `the kernel module is not loaded`, `the bridge fix is missing` | run `sudo u5303a-setup` |
+| `another program or notebook has the card open` | close the card there, or shut down that notebook's kernel |
+| `no permission to switch DMA off` | run `sudo u5303a-setup --unload`, then `sudo u5303a-setup` |
+| `ReadBurst failed`, `Invalid segment index` | check that the module is 3.5.5.7 or newer. If it is, DMA has failed: `sudo u5303a-setup --unload`, power off completely, set up again |
 
 ## Safety
 

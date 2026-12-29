@@ -22,46 +22,80 @@ a26 17
 #endif
 #endif
 
-a126 5
+a126 7
 
     dma_addr_t *   page_addr;   // bus address of every mapped page, as returned by dma_map_page()
     u32 *          page_len;    // and the length it was mapped with
     int            nbr_mapped;
     int            desc_mapped;
-a128 6
+    int            not_started; // the engine did not take its settings, so it was not started
+    int            direct;      // desc_addr is the address of the data, there is no descriptor
+a128 16
 // One descriptor per page, 32 bytes per descriptor, one PAGE_SIZE descriptor block.
 #define AGMODINST_MAX_PAGES 128
 
 // Marks a DMA channel that does not exist on this model.
 #define DMA_CHAN_NONE ((size_t)-1)
 
-a160 8
+// Target of the last descriptor of every chain, see agmodinst_alloc_end().
+#define DMA_END_SIZE (2 * PAGE_SIZE)
+#define DMA_END_WORDS 8            // the card can write one 32 byte beat there
+#define DMA_END_PATTERN 0x5a17c0deu // what the driver writes there, to see whether the card did
+
+// Fixed buffer for dma_mode 1 and 2: the largest block, as with one descriptor per page, and one page
+// behind it that stays unused.
+#define DMA_FIXED_BLOCK (AGMODINST_MAX_PAGES * PAGE_SIZE)
+#define DMA_FIXED_SIZE  (DMA_FIXED_BLOCK + PAGE_SIZE)
+
+a130 9
+    void *       fixed_virt;
+    dma_addr_t   fixed_addr;
+    void *       ring_virt;     // one page of descriptors, all the same
+    dma_addr_t   ring_addr;
+    struct agmodinst_dma dma_fixed;
+
+    void *       end_virt;
+    dma_addr_t   end_addr;
+
+a160 14
     struct mutex dma_lock;  // serializes DMA transfers and IRQ (de)registration
     spinlock_t   irq_lock;  // protects dma_wait, dma_armed and flag_waiting against the handler
     int          dma_armed; // a transfer is waiting for its completion interrupt
     int          dma_dead;  // a transfer timed out; bus mastering is off, no more DMA
     int          master_on; // pci_set_master() was done
+
+    // Read position of the card's data port, as last written by the user library.
+    u32          port_addr;     // address of the port in the direct area
+    u32          port_position; // relative to the start of the selected buffer
+    int          port_known;    // the two values above are valid
+    int          port_fresh;    // nothing was read since the library wrote the position
     int          touched;   // device was opened, so its registers may have been programmed
     int          gone;      // device was removed while still open
 
-a350 5
+a261 4
+// Data port: reading its first address gives the next word from the selected buffer.
+#define DATA_PORT_ADDR     0x8000 // in the direct area of the U5303A
+#define DATA_PORT_POSITION 0x04
+
+a350 6
 int agmodinst_dma_read(struct agmodinst_device* aq_dev, u32 local_addr, void __user *dest, size_t size);
 int agmodinst_dma_read_dual(struct agmodinst_device* aq_dev, u32 local_addr, void __user *dest, size_t size);
 int agmodinst_dma_read_iolibs(struct agmodinst_device* aq_dev, u32 local_addr, void __user *dest, size_t size);
+int agmodinst_dma_read_iolibs_fixed(struct agmodinst_device* aq_dev, u32 local_addr, void __user *dest, size_t size, int direct);
 int agmodinst_dma_read_iolibs_autostart(struct agmodinst_device* aq_dev, u32 local_addr, void __user *dest, size_t size);
 
 d358 2
-a359 8
+a359 5
 // readl/writel order the access against normal memory. The former volatile accesses did not stop
 // the compiler from moving descriptor writes after the register write that starts the DMA.
 // As before, the offset is rounded down to a multiple of 4.
 #define REG32_PTR(addr, offset) \
             ((void __iomem *)(unsigned long)((addr) + ((offset) & ~3UL)))
-
+d361 2
+a362 8
 #define READ_REG32(addr, offset)         readl(REG32_PTR(addr, offset))
 #define WRITE_REG32(addr, offset, value) writel((value), REG32_PTR(addr, offset))
-d361 2
-a362 5
+
 // True if the 32 bit register at this offset is inside a BAR of this size.
 static inline bool agmodinst_reg_ok(u64 bar_size, u64 offset)
 {
